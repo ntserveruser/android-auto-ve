@@ -1,0 +1,33 @@
+plugins { id "com.android.application" }
+
+def certDir = rootProject.file("certs")
+
+android {
+    namespace "com.aaproxy.ev"
+    compileSdk 35
+    buildToolsVersion "35.0.0"
+    defaultConfig {
+        applicationId "com.aaproxy.ev"
+        minSdk 29
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets.main.assets.srcDir(certDir)
+}
+
+tasks.withType(Test).configureEach {
+    systemProperty "certs", certDir.path
+    systemProperty "model", file("src/main/assets/ev_model.bin").path
+    testLogging { events "passed", "failed"; exceptionFormat "full" }
+}
+
+dependencies {
+    testImplementation "junit:junit:4.13.2"
+    // Même moteur TLS qu'Android, pour tester dans les conditions du téléphone.
+    testImplementation "org.conscrypt:conscrypt-openjdk-uber:2.5.2"
+}
