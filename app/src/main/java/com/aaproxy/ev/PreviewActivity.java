@@ -30,10 +30,13 @@ import java.util.concurrent.Executors;
 
 /** Aperçu sans voiture : le vrai Android Auto, à travers le même relais VE, affiché sur le téléphone. */
 public final class PreviewActivity extends Activity implements SurfaceHolder.Callback {
+    static final String EXTRA_DEMO_EXIT_ALERT = "demo_exit_alert";
+
     private static WeakReference<PreviewActivity> current = new WeakReference<>(null);
 
     private TextView status;
     private Session session;
+    private boolean demoExitAlert;
 
     static void closeIfOpen() {
         PreviewActivity a = current.get();
@@ -47,6 +50,7 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         current = new WeakReference<>(this);
+        demoExitAlert = getIntent() != null && getIntent().getBooleanExtra(EXTRA_DEMO_EXIT_ALERT, false);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -129,6 +133,8 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
         private volatile PreviewCar car;
         private volatile Socket screenEnd;
         private volatile ObdReader obd;
+        private volatile ExitAlertManager alerts;
+        private boolean demoScheduled;
         private MediaCodec decoder; // fil « preview-car » uniquement
 
         Session(SurfaceHolder holder) { this.holder = holder; }
@@ -140,6 +146,11 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
                 Settings settings = new Settings(PreviewActivity.this);
                 Battery battery = settings.newBattery();
                 Relay.Keys keys = RelayService.keys(PreviewActivity.this);
+                boolean visual = demoExitAlert || settings.exitBannerEnabled();
+                boolean voice = settings.exitVoiceEnabled();
+                if (visual || voice) {
+                    alerts = new ExitAlertManager(PreviewActivity.this, visual, voice);
+                }
                 if (!settings.obdAddress().isEmpty()) {
                     obd = new ObdReader(PreviewActivity.this, settings.obdAddress(), false, (soc, soh, temp) -> {
                         battery.setSoh(soh);
@@ -155,10 +166,11 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
                 Socket relayEnd = srv.accept();
                 screen.setTcpNoDelay(true);
                 relayEnd.setTcpNoDelay(true);
+                ExitAlertManager am = alerts;
                 relay = new Relay(new Relay.Link(relayEnd.getInputStream(), relayEnd.getOutputStream(), relayEnd),
                         n -> RelayService.connectAndroidAuto(n, () -> stopped, PreviewActivity.this::show),
                         keys, battery, RelayService.asset(PreviewActivity.this, "ev_model.bin"),
-                        PreviewActivity.this::show);
+                        PreviewActivity.this::show, am, am != null ? am.getVideoOverlay() : null);
                 car = new PreviewCar(new Relay.Link(screen.getInputStream(), screen.getOutputStream(), screen),
                         keys, this::decode);
                 new Thread(this::runCar, "preview-car").start();
@@ -190,6 +202,15 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
                     decoder.configure(MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,
                             PreviewCar.WIDTH, PreviewCar.HEIGHT), holder.getSurface(), null, 0);
                     decoder.start();
+                }
+                if (demoExitAlert && !demoScheduled && !config) {
+                    demoScheduled = true;
+                    ExitAlertManager am = alerts;
+                    if (am != null) {
+                        status.postDelayed(() -> {
+                            if (!stopped) am.triggerDemoAlert();
+                        }, 2000);
+                    }
                 }
                 int i;
                 while ((i = decoder.dequeueInputBuffer(10_000)) < 0) {
@@ -229,8 +250,11 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
             stopped = true;
             input.shutdown();
             if (obd != null) obd.cancel();
-            // Fermetures réseau hors du fil principal.
+            ExitAlertManager am = alerts;
+            alerts = null;
+            // Fermetures réseau et ressources hors du fil principal.
             new Thread(() -> {
+                if (am != null) am.close();
                 Relay r = relay;
                 if (r != null) r.close();
                 try {

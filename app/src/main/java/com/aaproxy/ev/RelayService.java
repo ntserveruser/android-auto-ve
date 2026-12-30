@@ -109,7 +109,7 @@ public final class RelayService extends Service {
             while (!stopped && failures < MAX_FAILURES) {
                 long t = System.nanoTime();
                 try {
-                    session(keys, battery, model);
+                    session(keys, battery, model, settings);
                 } catch (InterruptedException e) {
                     return;
                 } catch (Exception e) {
@@ -129,7 +129,7 @@ public final class RelayService extends Service {
         }
     }
 
-    private void session(Relay.Keys keys, Battery battery, byte[] model) throws Exception {
+    private void session(Relay.Keys keys, Battery battery, byte[] model, Settings settings) throws Exception {
         UsbManager usb = getSystemService(UsbManager.class);
         UsbAccessory[] list = usb.getAccessoryList();
         if (list == null || list.length == 0) throw new IOException("aucune voiture en USB");
@@ -137,16 +137,24 @@ public final class RelayService extends Service {
         ParcelFileDescriptor fd = usb.openAccessory(list[0]);
         if (fd == null) throw new IOException("USB de la voiture occupé");
         Journal.log("USB ouvert : " + list[0].getManufacturer() + " / " + list[0].getModel());
-        Relay r = new Relay(
-                new Relay.Link(new FileInputStream(fd.getFileDescriptor()),
-                        new FileOutputStream(fd.getFileDescriptor()), fd),
-                n -> connectAndroidAuto(n, () -> stopped, this::status), keys, battery, model, this::status);
-        relay = r;
-        if (stopped) {
-            r.close();
-            return;
+        ExitAlertManager alerts = (settings.exitBannerEnabled() || settings.exitVoiceEnabled())
+                ? new ExitAlertManager(this, settings.exitBannerEnabled(), settings.exitVoiceEnabled())
+                : null;
+        try {
+            Relay r = new Relay(
+                    new Relay.Link(new FileInputStream(fd.getFileDescriptor()),
+                            new FileOutputStream(fd.getFileDescriptor()), fd),
+                    n -> connectAndroidAuto(n, () -> stopped, this::status), keys, battery, model, this::status,
+                    alerts, alerts != null ? alerts.getVideoOverlay() : null);
+            relay = r;
+            if (stopped) {
+                r.close();
+                return;
+            }
+            r.run();
+        } finally {
+            if (alerts != null) alerts.close();
         }
-        r.run();
     }
 
     /** Attend le serveur d'Android Auto, en le démarrant si possible, et s'y connecte. */

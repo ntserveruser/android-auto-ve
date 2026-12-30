@@ -47,10 +47,47 @@ public final class Relay {
         }
     }
 
+    public static final class VideoConfig {
+        public final int width;
+        public final int height;
+        public final int fps;
+        public final int marginWidth;
+        public final int marginHeight;
+        public final int codec;
+
+        public VideoConfig(int width, int height, int fps, int marginWidth, int marginHeight, int codec) {
+            this.width = width;
+            this.height = height;
+            this.fps = fps;
+            this.marginWidth = marginWidth;
+            this.marginHeight = marginHeight;
+            this.codec = codec;
+        }
+    }
+
+    /** Envoi chiffré d'un message complet (fragmenté automatiquement si > 16 Ko) sur le canal vidéo. */
+    public interface VideoSink {
+        void send(byte[] msg, boolean control) throws IOException;
+    }
+
+    /** Filtre vidéo optionnel (ex. incrustation clignotante d'alerte sortie borne sur la vidéo H.264). */
+    public interface VideoFilter {
+        void onDiscovery(int videoChannel, java.util.List<VideoConfig> configs, VideoSink toCar, VideoSink toPhone);
+        boolean wantsPhoneVideo();
+        /** @return true si le message est consommé/ré-émis par le filtre, false pour le relayer tel quel */
+        boolean onPhoneVideoMessage(byte[] msg) throws IOException;
+        /** @return true si le message (ex. MEDIA_ACK) est consommé par le filtre, false pour le relayer */
+        boolean onCarVideoMessage(byte[] msg) throws IOException;
+        void close();
+    }
+
     private static final int MSG_SSL = 3, MSG_DISCOVERY_RESPONSE = 6;
+    private static final int MSG_CHANNEL_OPEN_REQUEST = 7, MSG_CHANNEL_OPEN_RESPONSE = 8, MSG_CHANNEL_CLOSE = 9;
     private static final int SENSOR_REQUEST = 0x8001, SENSOR_RESPONSE = 0x8002, SENSOR_BATCH = 0x8003;
     private static final int WHOLE = Frame.FIRST | Frame.LAST | Frame.ENCRYPTED;
     private static final int MAX_FRAGMENT = 16000;
+    private static final int MAX_NAV_MSG = 256 * 1024;
+    private static final int MAX_VIDEO_MSG = 4 * 1024 * 1024;
     private static final long RESEND_MS = 15_000;
 
     static final class Peer {
@@ -83,6 +120,8 @@ public final class Relay {
     private final Battery battery;
     private final byte[] modelTemplate;
     private final Log log;
+    private final NavMonitor navMonitor;
+    private final VideoFilter videoFilter;
 
     /** Au-delà, un serveur Android Auto qui se tait est jugé figé. */
     static int phoneReplyTimeoutMs = 10_000;
@@ -93,16 +132,26 @@ public final class Relay {
     private volatile int sensorChannel = -1;
     private volatile boolean carHasFuel;
     private volatile boolean modelRequested;
+    private volatile int navChannel = -1;
+    private volatile boolean syntheticNav;
+    private volatile int videoChannel = -1;
     private final AtomicReference<Throwable> failure = new AtomicReference<>();
     private final CountDownLatch done = new CountDownLatch(1);
 
     public Relay(Link carLink, PhoneLink phoneLink, Keys keys, Battery battery, byte[] modelTemplate, Log log) {
+        this(carLink, phoneLink, keys, battery, modelTemplate, log, null, null);
+    }
+
+    public Relay(Link carLink, PhoneLink phoneLink, Keys keys, Battery battery, byte[] modelTemplate,
+                 Log log, NavMonitor.Listener navListener, VideoFilter videoFilter) {
         this.car = new Peer(carLink, new Tls(keys.asPhone, false));
         this.phoneLink = phoneLink;
         this.keys = keys;
         this.battery = battery;
         this.modelTemplate = modelTemplate;
         this.log = log;
+        this.navMonitor = navListener == null ? null : new NavMonitor(navListener);
+        this.videoFilter = videoFilter;
     }
 
     /** Bloque jusqu'à la fin de la session ; lève la cause de l'arrêt sauf après close(). */
@@ -175,6 +224,8 @@ public final class Relay {
     public void close() {
         closed = true;
         done.countDown();
+        if (navMonitor != null) navMonitor.reset();
+        if (videoFilter != null) videoFilter.close();
         quietClose(car);
         quietClose(phone);
     }
@@ -243,20 +294,38 @@ public final class Relay {
                 && Frame.messageId(f.payload) == SENSOR_BATCH) {
             readCarSensors(f.payload);
         }
+        if (videoFilter != null && videoChannel >= 0 && f.channel == videoChannel
+                && f.encrypted() && (f.flags & Frame.CONTROL) == 0 && f.first() && f.last()) {
+            if (videoFilter.onCarVideoMessage(f.payload)) return;
+        }
         phone.send(f);
     }
 
     private byte[] patchDiscovery(byte[] m) {
         try {
-            Ev.Discovery d = Ev.patchDiscovery(body(m));
+            Ev.Discovery d = Ev.patchDiscovery(body(m), navMonitor != null);
             if (d.sensorChannel < 0) {
                 log.log("⚠ La voiture n'annonce aucun capteur : profil VE impossible");
                 return m;
             }
             carHasFuel = d.carHasFuel;
             sensorChannel = d.sensorChannel;
+            navChannel = d.navChannel;
+            syntheticNav = d.syntheticNav;
+            videoChannel = d.videoChannel;
+            if (videoFilter != null && d.videoChannel >= 0 && !d.videoConfigs.isEmpty()) {
+                int vch = d.videoChannel;
+                VideoSink toCar = (msg, ctrl) -> sendMessage(car, vch,
+                        Frame.ENCRYPTED | (ctrl ? Frame.CONTROL : 0), msg);
+                VideoSink toPhone = (msg, ctrl) -> sendMessage(phone, vch,
+                        Frame.ENCRYPTED | (ctrl ? Frame.CONTROL : 0), msg);
+                videoFilter.onDiscovery(vch, d.videoConfigs, toCar, toPhone);
+            }
+            String navInfo = d.navChannel >= 0
+                    ? (d.syntheticNav ? ", canal nav synthétique #" + d.navChannel : ", canal nav voiture #" + d.navChannel)
+                    : "";
             log.log("Profil VE ajouté (électrique, Type 2 + CCS)"
-                    + (d.carHasFuel ? ", la voiture annonce un capteur de niveau" : ""));
+                    + (d.carHasFuel ? ", la voiture annonce un capteur de niveau" : "") + navInfo);
             return message(MSG_DISCOVERY_RESPONSE, d.body);
         } catch (IllegalArgumentException e) {
             log.log("⚠ Description de la voiture illisible, transmise sans profil VE : " + e.getMessage());
@@ -276,6 +345,10 @@ public final class Relay {
 
     // ---- téléphone → voiture ----
 
+    private ByteArrayOutputStream navPartial;
+    private int navPartialFlags;
+    private ByteArrayOutputStream videoPartial;
+
     private void phoneToCar() throws IOException {
         Frame f = phone.receive();
         if (f.channel == sensorChannel && f.first() && f.last()
@@ -294,7 +367,90 @@ public final class Relay {
             modelRequested = true;
             return;
         }
+        if (navMonitor != null && navChannel >= 0 && f.channel == navChannel && f.encrypted()) {
+            handleNavFrame(f);
+            if (syntheticNav) return;
+        }
+        if (videoFilter != null && videoChannel >= 0 && f.channel == videoChannel
+                && f.encrypted() && (f.flags & Frame.CONTROL) == 0) {
+            if (handleVideoFrame(f)) return;
+        }
         car.send(f);
+    }
+
+    private void handleNavFrame(Frame f) throws IOException {
+        byte[] full;
+        int flags;
+        if (f.first() && f.last()) {
+            navPartial = null;
+            full = f.payload;
+            flags = f.flags;
+        } else {
+            if (f.first()) {
+                navPartial = new ByteArrayOutputStream();
+                navPartialFlags = f.flags;
+            }
+            if (navPartial == null) return;
+            if (navPartial.size() + f.payload.length > MAX_NAV_MSG) {
+                navPartial = null;
+                return;
+            }
+            navPartial.write(f.payload, 0, f.payload.length);
+            if (!f.last()) return;
+            full = navPartial.toByteArray();
+            flags = navPartialFlags;
+            navPartial = null;
+        }
+        int id = Frame.messageId(full);
+        if (syntheticNav) {
+            if (id == MSG_CHANNEL_OPEN_REQUEST) {
+                long reqId = Ev.varint(body(full), 2);
+                int status = reqId == navChannel ? 0 : 1;
+                int replyFlags = (flags & Frame.CONTROL) | WHOLE;
+                phone.send(new Frame(navChannel, replyFlags, 0,
+                        message(MSG_CHANNEL_OPEN_RESPONSE, new Proto.Writer().varint(1, status).done())));
+                if (status == 0) {
+                    // Signaler au téléphone que le cluster est prêt : sans 0x8001, Maps n'émet rien.
+                    phone.send(new Frame(navChannel, WHOLE, 0, message(NavMonitor.MSG_CLUSTER_START, new byte[0])));
+                }
+                return;
+            }
+            if (id == MSG_CHANNEL_CLOSE) {
+                navMonitor.reset();
+                return;
+            }
+        }
+        navMonitor.onMessage(full);
+    }
+
+    private boolean handleVideoFrame(Frame f) throws IOException {
+        if (!videoFilter.wantsPhoneVideo() && videoPartial == null) {
+            if (f.first() && f.last()) {
+                return videoFilter.onPhoneVideoMessage(f.payload);
+            }
+            return false; // flux H.264 multi-trames : passage direct sans copie hors alerte
+        }
+        byte[] full;
+        if (f.first() && f.last()) {
+            videoPartial = null;
+            full = f.payload;
+        } else {
+            if (f.first()) {
+                videoPartial = new ByteArrayOutputStream(Math.max(f.total, f.payload.length));
+            }
+            if (videoPartial == null) return false;
+            if (videoPartial.size() + f.payload.length > MAX_VIDEO_MSG) {
+                videoPartial = null;
+                return false;
+            }
+            videoPartial.write(f.payload, 0, f.payload.length);
+            if (!f.last()) return true;
+            full = videoPartial.toByteArray();
+            videoPartial = null;
+        }
+        if (videoFilter.onPhoneVideoMessage(full)) return true;
+        sendMessage(car, videoChannel, Frame.ENCRYPTED, full);
+        return true;
     }
 
     // ---- batterie → téléphone ----

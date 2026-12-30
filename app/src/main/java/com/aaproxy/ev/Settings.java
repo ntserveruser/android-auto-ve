@@ -47,4 +47,10 @@ final class Settings {
     }
 
     Battery newBattery() { return new Battery(vehicle(), !obdAddress().isEmpty(), manualPercent()); }
+
+    boolean exitBannerEnabled() { return p.getBoolean("exitBanner", true); }
+    void setExitBannerEnabled(boolean v) { p.edit().putBoolean("exitBanner", v).apply(); }
+
+    boolean exitVoiceEnabled() { return p.getBoolean("exitVoice", true); }
+    void setExitVoiceEnabled(boolean v) { p.edit().putBoolean("exitVoice", v).apply(); }
 }

@@ -75,8 +75,8 @@ public final class PreviewCar {
         switch (id) {
             case 5: send(0, 0, 6, discovery()); break;
             case 7:
-                send(ch, ch == 0 ? 0 : Frame.CONTROL, 8, status(0));
                 if (ch == INPUT) inputOpen = true;
+                send(ch, ch == 0 ? 0 : Frame.CONTROL, 8, status(0));
                 break;
             case 11: send(0, 0, 12, new Proto.Writer().varint(1, Ev.varint(body, 1)).done()); break;
             case 13: send(0, 0, 14, new Proto.Writer().varint(1, 2).done()); break;

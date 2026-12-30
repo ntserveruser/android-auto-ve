@@ -35,7 +35,7 @@ public final class MainActivity extends Activity {
     private Settings settings;
     private LinearLayout root;
     private TextView server, cert, log;
-    private Button auto, obd, reextract, manual, capacity, soh, consumption, weight;
+    private Button auto, obd, reextract, exitBanner, exitVoice, manual, capacity, soh, consumption, weight;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -55,15 +55,19 @@ public final class MainActivity extends Activity {
         button("4. Libérer la prise USB", this::freeUsb);
 
         text("Essayer", 18);
-        button("▶ Aperçu sur le téléphone (sans voiture)", () -> {
-            if (RelayService.isRunning()) {
-                toast("La voiture est branchée");
-                return;
-            }
-            AutoStart.forgetFailure();
-            startActivity(new Intent(this, PreviewActivity.class));
-        });
+        button("▶ Aperçu sur le téléphone (sans voiture)", () -> openPreview(false));
         server = text("", 14);
+
+        text("Alertes sortie borne (autoroute)", 18);
+        exitBanner = button("", () -> {
+            settings.setExitBannerEnabled(!settings.exitBannerEnabled());
+            refresh();
+        });
+        exitVoice = button("", () -> {
+            settings.setExitVoiceEnabled(!settings.exitVoiceEnabled());
+            refresh();
+        });
+        button("⚡ Tester le bandeau clignotant (aperçu)", () -> openPreview(true));
 
         text("Certificat côté voiture", 18);
         cert = text("", 14);
@@ -105,6 +109,17 @@ public final class MainActivity extends Activity {
         }, "cert-init").start();
     }
 
+    private void openPreview(boolean demoExit) {
+        if (RelayService.isRunning()) {
+            toast("La voiture est branchée");
+            return;
+        }
+        AutoStart.forgetFailure();
+        Intent i = new Intent(this, PreviewActivity.class);
+        if (demoExit) i.putExtra(PreviewActivity.EXTRA_DEMO_EXIT_ALERT, true);
+        startActivity(i);
+    }
+
     @Override protected void onResume() {
         super.onResume();
         Journal.listen(() -> runOnUiThread(() -> log.setText(Journal.text())));
@@ -126,6 +141,8 @@ public final class MainActivity extends Activity {
         refreshCert();
         auto.setText("1. Démarrage automatique : " + (AutoStart.enabled() ? "activé ✔" : "à activer"));
         obd.setText("3. Dongle OBD : " + (settings.obdAddress().isEmpty() ? "aucun (facultatif)" : settings.obdName() + " ✔"));
+        exitBanner.setText("Bandeau clignotant écran voiture : " + (settings.exitBannerEnabled() ? "activé ✔" : "désactivé"));
+        exitVoice.setText("Annonce vocale sortie borne : " + (settings.exitVoiceEnabled() ? "activée ✔" : "désactivée"));
         int m = settings.manualPercent();
         manual.setText("Niveau saisi à la main : " + (m < 0 ? "aucun" : m + " %"));
         capacity.setText(String.format(Locale.FRANCE, "Capacité à neuf : %.1f kWh", settings.capacityWh() / 1000.0));
