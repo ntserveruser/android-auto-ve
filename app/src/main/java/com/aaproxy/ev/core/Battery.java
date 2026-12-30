@@ -5,7 +5,10 @@ public final class Battery {
     /** Au-delà, une mesure OBD est jugée périmée. */
     static final long OBD_MAX_AGE_MS = 10 * 60_000;
 
-    public final int capacityWh;
+    private static final float DEFAULT_TEMP = 20;
+
+    private Vehicle vehicle;
+    private float outside = Float.NaN, pack = Float.NaN;
     /** Vrai si un dongle OBD est configuré : on ne s'appuie alors pas sur le capteur de la voiture. */
     public final boolean obdConfigured;
     private final double manual;
@@ -13,8 +16,8 @@ public final class Battery {
     private long obdAt;
 
     /** @param manual pourcentage saisi, ou négatif si aucun */
-    public Battery(int capacityWh, boolean obdConfigured, double manual) {
-        this.capacityWh = capacityWh;
+    public Battery(Vehicle vehicle, boolean obdConfigured, double manual) {
+        this.vehicle = vehicle;
         this.obdConfigured = obdConfigured;
         this.manual = manual;
     }
@@ -23,6 +26,21 @@ public final class Battery {
         obd = percent;
         obdAt = System.nanoTime() / 1_000_000;
     }
+
+    /** @param soh santé de la batterie lue par OBD, ou négatif si inconnue */
+    public synchronized void setSoh(double soh) { if (soh > 0) vehicle = vehicle.withSoh(soh); }
+
+    /** @param celsius température de la batterie lue par OBD, ou NaN si inconnue */
+    public synchronized void setPackTemp(float celsius) { if (!Float.isNaN(celsius)) pack = celsius; }
+
+    synchronized void setOutsideTemp(float celsius) { if (!Float.isNaN(celsius)) outside = celsius; }
+
+    /** Température à envoyer : extérieure si la voiture la donne, sinon celle de la batterie. */
+    synchronized float temperature() {
+        return !Float.isNaN(outside) ? outside : !Float.isNaN(pack) ? pack : DEFAULT_TEMP;
+    }
+
+    synchronized Vehicle vehicle() { return vehicle; }
 
     synchronized void setCar(double percent) { car = percent; }
 

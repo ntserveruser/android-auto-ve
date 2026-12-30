@@ -86,6 +86,14 @@ final class Proto {
             return this;
         }
 
+        /** Champ float (fixed32 petit-boutiste). */
+        Writer float32(int num, float v) {
+            raw((long) num << 3 | 5);
+            int bits = Float.floatToIntBits(v);
+            for (int i = 0; i < 32; i += 8) out.write(bits >>> i);
+            return this;
+        }
+
         Writer copy(Field f) {
             out.write(f.raw, 0, f.raw.length);
             return this;

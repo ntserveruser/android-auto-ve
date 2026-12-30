@@ -25,7 +25,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetSocketAddress;
-import java.net.ServerSocket;
 import java.net.Socket;
 import java.util.function.BooleanSupplier;
 
@@ -53,17 +52,6 @@ public final class RelayService extends Service {
     static void start(Context c) { c.startForegroundService(new Intent(c, RelayService.class)); }
 
     static boolean isRunning() { return running; }
-
-    /** Teste l'écoute sans se connecter : une connexion ouvrirait une vraie session Android Auto. */
-    static boolean aaServerReady() {
-        try (ServerSocket s = new ServerSocket()) {
-            s.setReuseAddress(false);
-            s.bind(new InetSocketAddress("127.0.0.1", AA_PORT));
-            return false;
-        } catch (IOException e) {
-            return true;
-        }
-    }
 
     @Override public IBinder onBind(Intent i) { return null; }
 
@@ -108,7 +96,11 @@ public final class RelayService extends Service {
             Relay.Keys keys = keys(this);
             byte[] model = asset(this, "ev_model.bin");
             if (!settings.obdAddress().isEmpty()) {
-                obd = new ObdReader(this, settings.obdAddress(), false, battery::setObd);
+                obd = new ObdReader(this, settings.obdAddress(), false, (soc, soh, temp) -> {
+                    battery.setSoh(soh);
+                    battery.setPackTemp(temp);
+                    battery.setObd(soc);
+                });
                 obd.start();
             } else if (battery.percent() < 0) {
                 Journal.log("Aucun dongle OBD ni niveau saisi : seul le niveau donné par la voiture pourra être utilisé");
@@ -148,7 +140,7 @@ public final class RelayService extends Service {
         Relay r = new Relay(
                 new Relay.Link(new FileInputStream(fd.getFileDescriptor()),
                         new FileOutputStream(fd.getFileDescriptor()), fd),
-                () -> connectAndroidAuto(() -> stopped, this::status), keys, battery, model, this::status);
+                n -> connectAndroidAuto(n, () -> stopped, this::status), keys, battery, model, this::status);
         relay = r;
         if (stopped) {
             r.close();
@@ -157,21 +149,39 @@ public final class RelayService extends Service {
         r.run();
     }
 
-    /** Attend le serveur d'Android Auto et s'y connecte. */
-    static Relay.Link connectAndroidAuto(BooleanSupplier stopped, Relay.Log status) throws IOException, InterruptedException {
-        boolean told = false;
+    /** Attend le serveur d'Android Auto, en le démarrant si possible, et s'y connecte. */
+    static Socket connectAndroidAuto(int attempt, BooleanSupplier stopped, Relay.Log status)
+            throws IOException, InterruptedException {
+        boolean restart = attempt > 0, asked = false;
+        String told = "";
         while (!stopped.getAsBoolean()) {
-            Socket s = new Socket();
-            try {
-                s.connect(new InetSocketAddress("127.0.0.1", AA_PORT), 1000);
-                s.setTcpNoDelay(true);
-                return new Relay.Link(s.getInputStream(), s.getOutputStream(), s);
-            } catch (IOException e) {
-                s.close();
-                if (!told) status.log("⚠ Démarrez le serveur unité principale dans Android Auto (menu ⋮)");
-                told = true;
-                Thread.sleep(1000);
+            if (!restart) {
+                Socket s = new Socket();
+                try {
+                    s.connect(new InetSocketAddress("127.0.0.1", AA_PORT), 1000);
+                    s.setTcpNoDelay(true);
+                    return s;
+                } catch (IOException e) {
+                    s.close();
+                }
             }
+            if (!AutoStart.busy()) {
+                String m;
+                AutoStart.Result r = asked ? AutoStart.Result.FAILED_RECENTLY : AutoStart.request(restart);
+                switch (r) {
+                    case RUNNING: m = "Démarrage du serveur Android Auto…"; asked = true; break;
+                    case LOCKED: m = "⚠ Déverrouillez le téléphone pour démarrer Android Auto"; break;
+                    default: m = restart
+                            ? "⚠ Android Auto est figé : arrêtez puis redémarrez son serveur (menu ⋮)"
+                            : "⚠ Démarrez le serveur de l'unité principale dans Android Auto (menu ⋮)";
+                }
+                if (!m.equals(told)) status.log(m);
+                told = m;
+                // Sans aide automatique, on laisse à l'utilisateur le temps d'agir puis on réessaie.
+                if (r != AutoStart.Result.LOCKED && r != AutoStart.Result.RUNNING) restart = false;
+            }
+            Thread.sleep(1000);
+            if (asked && !AutoStart.busy()) restart = false;
         }
         throw new InterruptedException();
     }

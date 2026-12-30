@@ -10,26 +10,30 @@ import com.aaproxy.ev.core.Elm327;
 
 import java.io.IOException;
 import java.util.UUID;
-import java.util.function.DoubleConsumer;
 
 /** Interroge périodiquement le dongle OBD Bluetooth (SPP) déjà appairé au téléphone. */
 final class ObdReader extends Thread {
+    interface Listener {
+        /** @param soh négatif si inconnue ; @param packTemp NaN si inconnue */
+        void onBattery(double soc, double soh, float packTemp);
+    }
+
     private static final UUID SPP = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
     private static final long POLL_MS = 10_000;
 
     private final Context ctx;
     private final String address;
     private final boolean once;
-    private final DoubleConsumer onSoc;
+    private final Listener listener;
     private volatile BluetoothSocket socket;
     private volatile boolean stopped;
 
-    ObdReader(Context ctx, String address, boolean once, DoubleConsumer onSoc) {
+    ObdReader(Context ctx, String address, boolean once, Listener listener) {
         super("obd");
         this.ctx = ctx.getApplicationContext();
         this.address = address;
         this.once = once;
-        this.onSoc = onSoc;
+        this.listener = listener;
     }
 
     @Override public void run() {
@@ -69,8 +73,12 @@ final class ObdReader extends Thread {
         boolean ok = true;
         while (!stopped) {
             double soc = elm.readSoc();
-            if (soc >= 0) onSoc.accept(soc);
-            else if (ok) Journal.log("OBD : réponse inexploitable « " + elm.lastReply.trim() + " »");
+            if (soc >= 0) {
+                double soh = elm.readSoh();
+                // Mémorisée : elle sert aussi aux trajets sans dongle.
+                if (soh > 0) new Settings(ctx).setSohPercent((float) soh);
+                listener.onBattery(soc, soh, elm.readTemp());
+            } else if (ok) Journal.log("OBD : réponse inexploitable « " + elm.lastReply.trim() + " »");
             ok = soc >= 0;
             if (once) return;
             sleep(POLL_MS);

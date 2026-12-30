@@ -4,10 +4,12 @@ import android.content.Context;
 import android.content.SharedPreferences;
 
 import com.aaproxy.ev.core.Battery;
+import com.aaproxy.ev.core.Vehicle;
 
 final class Settings {
-    /** Capacité utile de l'ë-C4 50 kWh. */
-    static final int DEFAULT_CAPACITY_WH = 46300;
+    /** Calibration ë-C4 2021 reprise de proxy_launcher. */
+    static final int DEFAULT_CAPACITY_WH = 40000, DEFAULT_WH_PER_KM = 185, DEFAULT_WEIGHT_KG = 1560;
+    static final int DEFAULT_SOH = 95;
     /** Un niveau saisi à la main n'est plus crédible après ce délai. */
     private static final long MANUAL_MAX_AGE_MS = 12 * 3600_000L;
 
@@ -17,6 +19,18 @@ final class Settings {
 
     int capacityWh() { return p.getInt("capacity", DEFAULT_CAPACITY_WH); }
     void setCapacityWh(int v) { p.edit().putInt("capacity", v).apply(); }
+
+    /** Santé de la batterie : dernière lecture OBD ou saisie. */
+    float sohPercent() { return p.getFloat("soh", DEFAULT_SOH); }
+    void setSohPercent(float v) { p.edit().putFloat("soh", v).apply(); }
+
+    int whPerKm() { return p.getInt("whPerKm", DEFAULT_WH_PER_KM); }
+    void setWhPerKm(int v) { p.edit().putInt("whPerKm", v).apply(); }
+
+    int weightKg() { return p.getInt("weight", DEFAULT_WEIGHT_KG); }
+    void setWeightKg(int v) { p.edit().putInt("weight", v).apply(); }
+
+    Vehicle vehicle() { return new Vehicle(capacityWh(), sohPercent(), whPerKm(), weightKg()); }
 
     String obdAddress() { return p.getString("obd", ""); }
     String obdName() { return p.getString("obdName", ""); }
@@ -32,5 +46,5 @@ final class Settings {
         p.edit().putInt("manual", v).putLong("manualAt", System.currentTimeMillis()).apply();
     }
 
-    Battery newBattery() { return new Battery(capacityWh(), !obdAddress().isEmpty(), manualPercent()); }
+    Battery newBattery() { return new Battery(vehicle(), !obdAddress().isEmpty(), manualPercent()); }
 }

@@ -5,6 +5,7 @@ import java.util.List;
 /** Réécritures protobuf qui déclarent la voiture comme VE et construisent le modèle d'énergie. */
 final class Ev {
     static final int SENSOR_FUEL = 6;
+    static final int SENSOR_ENVIRONMENT = 11;
     static final int SENSOR_ENERGY_MODEL = 23;
     static final int FUEL_ELECTRIC = 10;
     static final int CONNECTOR_MENNEKES = 2, CONNECTOR_COMBO_2 = 5;
@@ -65,11 +66,36 @@ final class Ev {
                 .done();
     }
 
-    /** SensorBatch contenant le modèle d'énergie, avec niveau et capacité en Wh. */
-    static byte[] energyModel(byte[] template, double percent, int capacityWh) {
-        long level = Math.round(percent / 100.0 * capacityWh);
-        byte[] b = setVarint(template, level, 23, 1, 3, 1);
-        return setVarint(b, capacityWh, 23, 1, 4, 1);
+    /**
+     * SensorBatch contenant le modèle d'énergie. Du modèle d'origine (un pick-up Ford), on ne garde que
+     * les courbes de puissance et de charge ; batterie, masse et résistances sont celles de la voiture.
+     */
+    static byte[] energyModel(byte[] template, double percent, Vehicle v, float celsius) {
+        byte[] model = null;
+        for (Proto.Field f : Proto.parse(template)) if (f.num == SENSOR_ENERGY_MODEL) model = f.bytes;
+        if (model == null) throw new IllegalArgumentException("modèle VE absent");
+        Proto.Writer w = new Proto.Writer();
+        for (Proto.Field f : Proto.parse(model)) {
+            if (f.num == 1) w.bytes(1, state(f.bytes, percent, v, celsius));
+            else if (f.num == 2) w.bytes(2, new Proto.Writer()
+                    .bytes(1, new Proto.Writer().float32(1, v.rollingNewtons()).done())
+                    .bytes(2, new Proto.Writer().float32(1, Vehicle.FRONTAL_AREA_M2).done())
+                    .bytes(3, new Proto.Writer().float32(1, v.dragCoefficient()).done()).done());
+            else w.copy(f);
+        }
+        return new Proto.Writer().bytes(SENSOR_ENERGY_MODEL, w.done()).done();
+    }
+
+    private static byte[] state(byte[] template, double percent, Vehicle v, float celsius) {
+        int capacity = v.usableWh();
+        Proto.Writer w = new Proto.Writer()
+                .bytes(2, new Proto.Writer().varint(1, v.weightKg).done())
+                .bytes(3, new Proto.Writer().varint(1, Math.round(percent / 100 * capacity)).done())
+                .bytes(4, new Proto.Writer().varint(1, capacity).done());
+        for (Proto.Field f : Proto.parse(template)) {
+            if (f.num != 2 && f.num != 3 && f.num != 4 && f.num != 6 && f.num != 7) w.copy(f);
+        }
+        return w.float32(6, Vehicle.AIR_DENSITY).float32(7, celsius).done();
     }
 
     /** Remplace le premier varint trouvé au chemin de champs donné. */
@@ -97,6 +123,15 @@ final class Ev {
         if (fuel == null || fuel.bytes == null) return -1;
         long v = varint(fuel.bytes, 1);
         return v > 0 && v <= 100 ? (int) v : -1;
+    }
+
+    /** Température extérieure (°C) publiée par la voiture dans un SensorBatch, ou NaN. */
+    static float outsideTemp(byte[] batch) {
+        Proto.Field env = find(Proto.parse(batch), SENSOR_ENVIRONMENT);
+        Proto.Field t = env == null || env.bytes == null ? null : find(Proto.parse(env.bytes), 1);
+        if (t == null || t.wire != 0) return Float.NaN;
+        float c = (int) t.varint / 1000f; // int32 en millièmes, négatif possible
+        return c >= -40 && c <= 65 ? c : Float.NaN;
     }
 
     static long varint(byte[] msg, int num) {

@@ -1,1 +1,4 @@
-<resources><string name="app_name">Android Auto VE</string></resources>
+<resources>
+    <string name="app_name">Android Auto VE</string>
+    <string name="auto_start_description">Démarre le serveur d\'Android Auto quand vous branchez la voiture ou ouvrez l\'aperçu. N\'agit que dans l\'app Android Auto, et seulement à ce moment-là.</string>
+</resources>

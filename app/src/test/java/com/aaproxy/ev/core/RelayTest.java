@@ -105,10 +105,7 @@ public class RelayTest {
             car = new End(new Socket(carSrv.getInetAddress(), carSrv.getLocalPort()), true);
             relayCar = carSrv.accept();
             Relay.Keys keys = new Relay.Keys(pem("md_cert.pem"), pem("md_key.pem"), pem("hu_cert.pem"), pem("hu_key.pem"));
-            relay = new Relay(new Relay.Link(relayCar.getInputStream(), relayCar.getOutputStream(), relayCar), () -> {
-                Socket c = new Socket(aaSrv.getInetAddress(), aaSrv.getLocalPort());
-                return new Relay.Link(c.getInputStream(), c.getOutputStream(), c);
-            }, keys, b, model, System.out::println);
+            relay = new Relay(new Relay.Link(relayCar.getInputStream(), relayCar.getOutputStream(), relayCar), n -> new Socket(aaSrv.getInetAddress(), aaSrv.getLocalPort()), keys, b, model, System.out::println);
             Thread t = new Thread(() -> {
                 try { relay.run(); } catch (Exception e) { System.out.println("fin : " + e.getMessage()); }
             });
@@ -168,6 +165,8 @@ public class RelayTest {
         assertEquals(List.of(2L, 5L), plugs);
     }
 
+    static final Vehicle EV = new Vehicle(46300, 100, 185, 1560);
+
     static byte[] request(int type) { return new Proto.Writer().varint(1, type).varint(2, 0).done(); }
 
     void expectBattery(long wh, long capacity) throws Exception {
@@ -186,7 +185,7 @@ public class RelayTest {
     }
 
     @Test(timeout = 30_000) public void obdLevelReachesPhone() throws Exception {
-        start(new Battery(46300, true, -1), 10, false);
+        start(new Battery(EV, true, -1), 10, false);
         phone.enc(5, 3, 0, msg(0x8001, request(13)));
         assertEquals("autres capteurs : transmis à la voiture", 0x8001, Frame.messageId(car.read().payload));
         phone.enc(5, 3, 0, msg(0x8001, request(23)));
@@ -197,10 +196,12 @@ public class RelayTest {
         expectBattery(23150, 46300);
         battery.setObd(49);
         expectBattery(22687, 46300);
+        battery.setSoh(90); // même niveau : la nouvelle capacité doit partir quand même
+        expectBattery(20418, 41670);
     }
 
     @Test(timeout = 30_000) public void carFuelSensorIsUsedWithoutObd() throws Exception {
-        start(new Battery(46300, false, -1), 10, true);
+        start(new Battery(EV, false, -1), 10, true);
         phone.enc(5, 3, 0, msg(0x8001, request(23)));
         Frame r = car.read();
         assertEquals(0x8001, Frame.messageId(r.payload));
@@ -211,7 +212,7 @@ public class RelayTest {
     }
 
     @Test(timeout = 30_000) public void bigDiscoveryAndVideoSurvive() throws Exception {
-        start(new Battery(46300, false, 60), 20000, false);
+        start(new Battery(EV, false, 60), 20000, false);
         byte[] video = new byte[16384];
         new Random(1).nextBytes(video);
         Thread w = new Thread(() -> {
@@ -239,10 +240,7 @@ public class RelayTest {
              ServerSocket aaSrv = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             Socket p = new Socket(carSrv.getInetAddress(), carSrv.getLocalPort());
             Socket c = carSrv.accept();
-            relay = new Relay(new Relay.Link(c.getInputStream(), c.getOutputStream(), c), () -> {
-                Socket a = new Socket(aaSrv.getInetAddress(), aaSrv.getLocalPort());
-                return new Relay.Link(a.getInputStream(), a.getOutputStream(), a);
-            }, keys, new Battery(46300, false, 60), model, System.out::println);
+            relay = new Relay(new Relay.Link(c.getInputStream(), c.getOutputStream(), c), n -> new Socket(aaSrv.getInetAddress(), aaSrv.getLocalPort()), keys, new Battery(EV, false, 60), model, System.out::println);
             preview = new PreviewCar(new Relay.Link(p.getInputStream(), p.getOutputStream(), p), keys,
                     (d, config, ts) -> frames.add(d));
             Thread t1 = new Thread(() -> { try { relay.run(); } catch (Exception ignored) { } });
@@ -292,14 +290,65 @@ public class RelayTest {
         assertEquals(0x8003, Frame.messageId(phone.read().payload));
     }
 
+    @Test(timeout = 10_000) public void frozenServerIsRetried() throws Exception {
+        int old = Relay.phoneReplyTimeoutMs;
+        Relay.phoneReplyTimeoutMs = 200;
+        List<Integer> attempts = new java.util.concurrent.CopyOnWriteArrayList<>();
+        try (ServerSocket carSrv = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+             ServerSocket frozen = new ServerSocket(0, 5, InetAddress.getLoopbackAddress());
+             ServerSocket good = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+            Socket c = new Socket(carSrv.getInetAddress(), carSrv.getLocalPort());
+            Socket rc = carSrv.accept();
+            relay = new Relay(new Relay.Link(rc.getInputStream(), rc.getOutputStream(), rc), n -> {
+                attempts.add(n);
+                return new Socket(InetAddress.getLoopbackAddress(), (n == 0 ? frozen : good).getLocalPort());
+            }, new Relay.Keys(pem("md_cert.pem"), pem("md_key.pem"), pem("hu_cert.pem"), pem("hu_key.pem")),
+                    new Battery(EV, false, -1), model, System.out::println);
+            Thread t = new Thread(() -> { try { relay.run(); } catch (Exception ignored) { } });
+            t.setDaemon(true);
+            t.start();
+            End car = new End(c, true);
+            car.plain(1, new byte[] {0, 1, 0, 6});
+            End aa = new End(good.accept(), false);
+            assertEquals(1, Frame.messageId(aa.read().payload));
+            aa.plain(2, new byte[6]);
+            assertEquals(2, Frame.messageId(car.read().payload));
+            assertEquals(List.of(0, 1), attempts);
+        } finally {
+            Relay.phoneReplyTimeoutMs = old;
+        }
+    }
+
+    @Test public void serverDetection() throws Exception {
+        int port;
+        try (ServerSocket s = new ServerSocket(0)) { // toutes interfaces, comme Android Auto
+            port = s.getLocalPort();
+            assertTrue(AaMenu.listening(port));
+            // Fermée d'abord côté serveur : sa connexion reste en TIME_WAIT.
+            Socket c = new Socket("127.0.0.1", port);
+            s.accept().close();
+            c.close();
+        }
+        assertFalse(AaMenu.listening(port));
+    }
+
+    @Test public void menuLabels() {
+        assertEquals(AaMenu.Item.START, AaMenu.classify("Démarrer le serveur de l’unité principale", null, null));
+        assertEquals(AaMenu.Item.STOP, AaMenu.classify("Arrêter le serveur de l'unité principale", null, null));
+        assertEquals(AaMenu.Item.START, AaMenu.classify("Start head unit server", null, null));
+        assertEquals(AaMenu.Item.STOP, AaMenu.classify("Stop head unit server", null, null));
+        assertEquals(AaMenu.Item.OVERFLOW, AaMenu.classify(null, "Plus d’options", "android.widget.ImageView"));
+        assertEquals(AaMenu.Item.OTHER, AaMenu.classify("Paramètres pour les développeurs", null, null));
+    }
+
     @Test public void batteryPriorities() {
-        Battery b = new Battery(1, true, 40);
+        Battery b = new Battery(EV, true, 40);
         assertEquals(40, b.percent(), 0);
         b.setCar(50);
         assertEquals(50, b.percent(), 0);
         b.setObd(60);
         assertEquals(60, b.percent(), 0);
-        assertEquals(-1, new Battery(1, false, -1).percent(), 0);
+        assertEquals(-1, new Battery(EV, false, -1).percent(), 0);
     }
 
     @Test public void legacyCipherIsOffered() throws Exception {
@@ -309,6 +358,55 @@ public class RelayTest {
         boolean found = false;
         for (int i = 0; i + 1 < hello.length; i++) found |= hello[i] == 0 && hello[i + 1] == 0x2f;
         assertTrue("TLS_RSA_WITH_AES_128_CBC_SHA", found);
+    }
+
+    private static byte[] at(byte[] msg, int... path) {
+        for (int n : path) {
+            byte[] next = null;
+            for (Proto.Field f : Proto.parse(msg)) if (f.num == n && next == null) next = f.wire == 5 ? f.raw : f.bytes;
+            assertNotNull("champ " + n, next);
+            msg = next;
+        }
+        return msg;
+    }
+
+    private static float f32(byte[] msg, int... path) {
+        byte[] raw = at(msg, path);
+        return java.nio.ByteBuffer.wrap(raw, 1, 4).order(java.nio.ByteOrder.LITTLE_ENDIAN).getFloat();
+    }
+
+    /** Mêmes valeurs que la calibration ë-C4 de proxy_launcher. */
+    @Test public void vehicleReplacesTemplateTruck() {
+        byte[] m = Ev.energyModel(model, 80, new Vehicle(40000, 95, 185, 1560), -5);
+        assertEquals(1560, Ev.varint(at(m, 23, 1, 2), 1));
+        assertEquals(30400, Ev.varint(at(m, 23, 1, 3), 1));
+        assertEquals(38000, Ev.varint(at(m, 23, 1, 4), 1));
+        assertEquals(1.225f, f32(m, 23, 1, 6), 0);
+        assertEquals(-5f, f32(m, 23, 1, 7), 0);
+        assertEquals(253.08f, f32(m, 23, 2, 1, 1), 0.01f);
+        assertEquals(2.25f, f32(m, 23, 2, 2, 1), 0);
+        assertEquals(0.321f, f32(m, 23, 2, 3, 1), 0.001f);
+        for (int n : new int[] {3, 4, 5, 8, 9}) assertArrayEquals(at(model, 23, n), at(m, 23, n));
+    }
+
+    @Test public void outsideTemperature() {
+        Battery b = new Battery(EV, true, -1);
+        assertEquals(20, b.temperature(), 0);
+        b.setPackTemp(12);
+        assertEquals(12, b.temperature(), 0);
+        b.setOutsideTemp(Ev.outsideTemp(
+                new Proto.Writer().bytes(11, new Proto.Writer().varint(1, -3500).done()).done()));
+        assertEquals(-3.5f, b.temperature(), 0);
+        b.setOutsideTemp(Ev.outsideTemp(new byte[0]));
+        assertEquals(-3.5f, b.temperature(), 0);
+    }
+
+    @Test public void obdHealthAndTemperature() {
+        assertEquals(94.8125, Elm327.parseSoh("62D8600005ED\r"), 0);
+        assertEquals(95.0, Elm327.parseSoh("62 D8 60 05 F0\r"), 0);
+        assertEquals(-1, Elm327.parseSoh("NO DATA"), 0);
+        assertEquals(25, Elm327.parseTemp("62D8EF41\r"), 0);
+        assertTrue(Float.isNaN(Elm327.parseTemp("7F2231")));
     }
 
     @Test public void obdReplies() throws Exception {

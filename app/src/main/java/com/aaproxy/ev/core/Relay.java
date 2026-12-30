@@ -5,6 +5,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Socket;
 import java.util.Arrays;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
@@ -19,7 +20,10 @@ public final class Relay {
     public interface Log { void log(String message); }
 
     /** Ouvre la liaison vers Android Auto, une fois que la voiture a parlé. */
-    public interface PhoneLink { Link open() throws IOException, InterruptedException; }
+    public interface PhoneLink {
+        /** @param attempt 0, puis plus si le serveur a accepté la connexion précédente sans répondre */
+        Socket open(int attempt) throws IOException, InterruptedException;
+    }
 
     public static final class Link {
         final InputStream in;
@@ -80,6 +84,10 @@ public final class Relay {
     private final byte[] modelTemplate;
     private final Log log;
 
+    /** Au-delà, un serveur Android Auto qui se tait est jugé figé. */
+    static int phoneReplyTimeoutMs = 10_000;
+    private static final int PHONE_ATTEMPTS = 3;
+
     private volatile Peer phone;
     private volatile boolean closed;
     private volatile int sensorChannel = -1;
@@ -102,10 +110,9 @@ public final class Relay {
         try {
             Frame version = awaitVersion();
             log.log("La voiture a répondu, connexion à Android Auto…");
-            phone = new Peer(phoneLink.open(), new Tls(keys.asCar, true));
+            Frame reply = greetPhone(version);
             if (closed) return;
-            phone.send(version);
-            car.send(phone.reader.read());
+            car.send(reply);
 
             handshake(phone, true);
             log.log("Côté téléphone : TLS établi (" + phone.tls.suite() + ")");
@@ -120,6 +127,28 @@ public final class Relay {
             if (t != null && !closed) throw new IOException(t.getMessage(), t);
         } finally {
             close();
+        }
+    }
+
+    private Frame greetPhone(Frame version) throws IOException, InterruptedException {
+        for (int attempt = 0; ; attempt++) {
+            Socket s = phoneLink.open(attempt);
+            phone = new Peer(new Link(s.getInputStream(), s.getOutputStream(), s), new Tls(keys.asCar, true));
+            if (closed) {
+                s.close();
+                return null;
+            }
+            try {
+                s.setSoTimeout(phoneReplyTimeoutMs);
+                phone.send(version);
+                Frame reply = phone.reader.read();
+                s.setSoTimeout(0);
+                return reply;
+            } catch (IOException e) {
+                s.close();
+                if (closed || attempt + 1 >= PHONE_ATTEMPTS) throw e;
+                log.log("Android Auto ne répond pas (" + e.getMessage() + ")");
+            }
         }
     }
 
@@ -212,7 +241,7 @@ public final class Relay {
         }
         if (f.channel == sensorChannel && f.first() && f.last()
                 && Frame.messageId(f.payload) == SENSOR_BATCH) {
-            readCarLevel(f.payload);
+            readCarSensors(f.payload);
         }
         phone.send(f);
     }
@@ -235,10 +264,11 @@ public final class Relay {
         }
     }
 
-    private void readCarLevel(byte[] m) {
+    private void readCarSensors(byte[] m) {
         try {
             int level = Ev.fuelLevel(body(m));
             if (level > 0) battery.setCar(level);
+            battery.setOutsideTemp(Ev.outsideTemp(body(m)));
         } catch (IllegalArgumentException ignored) {
             // lot de capteurs non standard : relayé tel quel
         }
@@ -270,20 +300,25 @@ public final class Relay {
     // ---- batterie → téléphone ----
 
     private double lastSent = -1;
+    private byte[] lastModel = {};
     private long lastSentAt;
 
     private void pushBattery() throws Exception {
         if (done.await(500, java.util.concurrent.TimeUnit.MILLISECONDS)) return;
         double pct = battery.percent();
         long now = System.nanoTime() / 1_000_000;
-        if (!modelRequested || pct < 0 || pct == lastSent && now - lastSentAt < RESEND_MS) return;
+        if (!modelRequested || pct < 0) return;
+        Vehicle v = battery.vehicle();
+        byte[] model = Ev.energyModel(modelTemplate, pct, v, battery.temperature());
+        if (Arrays.equals(model, lastModel) && now - lastSentAt < RESEND_MS) return;
         phone.send(new Frame(sensorChannel, WHOLE, 0,
-                message(SENSOR_BATCH, Ev.energyModel(modelTemplate, pct, battery.capacityWh))));
+                message(SENSOR_BATCH, model)));
         if (pct != lastSent) {
-            log.log(String.format(java.util.Locale.FRANCE, "Batterie envoyée à Android Auto : %.1f %% (%s)",
-                    pct, battery.source()));
+            log.log(String.format(java.util.Locale.FRANCE, "Batterie envoyée à Android Auto : %.1f %% de %.1f kWh (%s, SoH %.1f %%)",
+                    pct, v.usableWh() / 1000.0, battery.source(), v.sohPercent));
         }
         lastSent = pct;
+        lastModel = model;
         lastSentAt = now;
     }
 

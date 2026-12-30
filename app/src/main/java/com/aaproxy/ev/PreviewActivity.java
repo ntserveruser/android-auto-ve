@@ -141,7 +141,11 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
                 Battery battery = settings.newBattery();
                 Relay.Keys keys = RelayService.keys(PreviewActivity.this);
                 if (!settings.obdAddress().isEmpty()) {
-                    obd = new ObdReader(PreviewActivity.this, settings.obdAddress(), false, battery::setObd);
+                    obd = new ObdReader(PreviewActivity.this, settings.obdAddress(), false, (soc, soh, temp) -> {
+                        battery.setSoh(soh);
+                        battery.setPackTemp(temp);
+                        battery.setObd(soc);
+                    });
                     obd.start();
                 } else if (battery.percent() < 0) {
                     show("⚠ Aucun niveau de batterie : saisissez-en un dans l'app pour voir les données VE");
@@ -152,7 +156,7 @@ public final class PreviewActivity extends Activity implements SurfaceHolder.Cal
                 screen.setTcpNoDelay(true);
                 relayEnd.setTcpNoDelay(true);
                 relay = new Relay(new Relay.Link(relayEnd.getInputStream(), relayEnd.getOutputStream(), relayEnd),
-                        () -> RelayService.connectAndroidAuto(() -> stopped, PreviewActivity.this::show),
+                        n -> RelayService.connectAndroidAuto(n, () -> stopped, PreviewActivity.this::show),
                         keys, battery, RelayService.asset(PreviewActivity.this, "ev_model.bin"),
                         PreviewActivity.this::show);
                 car = new PreviewCar(new Relay.Link(screen.getInputStream(), screen.getOutputStream(), screen),

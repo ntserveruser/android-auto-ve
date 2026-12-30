@@ -7,7 +7,6 @@ import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
-import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -23,18 +22,18 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.aaproxy.ev.core.AaMenu;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.function.IntConsumer;
 
 public final class MainActivity extends Activity {
-    private static final String AA = "com.google.android.projection.gearhead";
-
     private Settings settings;
     private LinearLayout root;
     private TextView server, log;
-    private Button obd, manual, capacity;
+    private Button auto, obd, manual, capacity, soh, consumption, weight;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -47,19 +46,37 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
         setContentView(scroll);
 
-        server = text("", 16);
-        button("Ouvrir Android Auto (démarrer le serveur)", this::openAndroidAuto);
-        button("Aperçu sur le téléphone (sans voiture)", () -> {
-            if (RelayService.isRunning()) toast("La voiture est branchée");
-            else startActivity(new Intent(this, PreviewActivity.class));
-        });
-        button("Aide à la mise en route", this::help);
-        text("Batterie", 18);
+        text("Installation (une seule fois)", 18);
+        auto = button("", this::enableAutoStart);
+        button("2. Mode développeur d'Android Auto", this::developerMode);
         obd = button("", this::chooseObd);
+        button("4. Libérer la prise USB", this::freeUsb);
+
+        text("Essayer", 18);
+        button("▶ Aperçu sur le téléphone (sans voiture)", () -> {
+            if (RelayService.isRunning()) {
+                toast("La voiture est branchée");
+                return;
+            }
+            AutoStart.forgetFailure();
+            startActivity(new Intent(this, PreviewActivity.class));
+        });
+        server = text("", 14);
+
+        text("Batterie", 18);
         button("Tester le dongle OBD", this::testObd);
         manual = button("", () -> askNumber("Niveau actuel en % (vide = effacer)", 1, 100, v -> settings.setManualPercent(v)));
-        capacity = button("", () -> askNumber("Capacité utile en Wh", 5000, 200000,
+
+        text("Autonomie (vide = valeur d'origine ë-C4 2021)", 18);
+        capacity = button("", () -> askNumber("Capacité utile à neuf, en Wh", 5000, 200000,
                 v -> settings.setCapacityWh(v < 0 ? Settings.DEFAULT_CAPACITY_WH : v)));
+        soh = button("", () -> askNumber("Santé de la batterie (SoH) en %, remplacée par la lecture OBD", 50, 100,
+                v -> settings.setSohPercent(v < 0 ? Settings.DEFAULT_SOH : v)));
+        consumption = button("", () -> askNumber("Consommation à 110 km/h, en Wh/km", 120, 300,
+                v -> settings.setWhPerKm(v < 0 ? Settings.DEFAULT_WH_PER_KM : v)));
+        weight = button("", () -> askNumber("Masse en kg, passagers compris", 800, 4500,
+                v -> settings.setWeightKg(v < 0 ? Settings.DEFAULT_WEIGHT_KG : v)));
+
         text("Journal", 18);
         button("Copier le journal", () -> {
             getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("journal", Journal.text()));
@@ -87,48 +104,61 @@ public final class MainActivity extends Activity {
     }
 
     private void refresh() {
-        server.setText("Vérification…");
         new Thread(() -> {
-            boolean ready = RelayService.aaServerReady();
-            runOnUiThread(() -> server.setText(ready
-                    ? "✔ Serveur Android Auto démarré. Branchez la voiture."
-                    : "✘ Serveur Android Auto arrêté. Ouvrez Android Auto, puis ⋮ → « Démarrer le serveur unité principale »."));
+            boolean ready = AaMenu.listening(RelayService.AA_PORT);
+            runOnUiThread(() -> server.setText(ready ? "Serveur Android Auto : démarré ✔"
+                    : AutoStart.enabled() ? "Serveur Android Auto : arrêté, il démarrera tout seul"
+                    : "Serveur Android Auto : arrêté, faites l'étape 1 ou démarrez-le à la main (Android Auto → ⋮)"));
         }).start();
-        obd.setText("Dongle OBD : " + (settings.obdAddress().isEmpty() ? "aucun" : settings.obdName()));
+        auto.setText("1. Démarrage automatique : " + (AutoStart.enabled() ? "activé ✔" : "à activer"));
+        obd.setText("3. Dongle OBD : " + (settings.obdAddress().isEmpty() ? "aucun (facultatif)" : settings.obdName() + " ✔"));
         int m = settings.manualPercent();
         manual.setText("Niveau saisi à la main : " + (m < 0 ? "aucun" : m + " %"));
-        capacity.setText(String.format(Locale.FRANCE, "Capacité : %.1f kWh", settings.capacityWh() / 1000.0));
+        capacity.setText(String.format(Locale.FRANCE, "Capacité à neuf : %.1f kWh", settings.capacityWh() / 1000.0));
+        soh.setText(String.format(Locale.FRANCE, "SoH : %.1f %% → %.1f kWh utiles",
+                settings.sohPercent(), settings.vehicle().usableWh() / 1000.0));
+        consumption.setText("Consommation à 110 km/h : " + settings.whPerKm() + " Wh/km");
+        weight.setText("Masse : " + settings.weightKg() + " kg");
         log.setText(Journal.text());
     }
 
-    private void openAndroidAuto() {
-        try {
-            startActivity(new Intent(AA + ".SETTINGS").setPackage(AA));
-        } catch (ActivityNotFoundException | SecurityException e) {
-            openAppInfo();
-        }
-    }
-
-    private void openAppInfo() {
+    private void openAppInfo(String pkg) {
         startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", AA, null)));
+                Uri.fromParts("package", pkg, null)));
     }
 
-    private void help() {
-        new AlertDialog.Builder(this)
-                .setTitle("Mise en route")
-                .setMessage("Une seule fois :\n"
-                        + "1. Android Auto → touchez 10 fois « Version » pour activer le mode développeur.\n"
-                        + "2. Fiche de l'app Android Auto → Ouvrir par défaut → effacez les préférences, "
-                        + "pour qu'Android vous laisse choisir l'app au branchement.\n"
-                        + "3. Appairez le dongle OBD dans les réglages Bluetooth, puis choisissez-le ici.\n\n"
-                        + "Après chaque redémarrage du téléphone :\n"
-                        + "4. Android Auto → ⋮ → « Démarrer le serveur unité principale ».\n\n"
-                        + "Dans la voiture :\n"
-                        + "5. Branchez le câble et choisissez « Android Auto VE » → Toujours.")
-                .setPositiveButton("OK", null)
-                .setNeutralButton("Fiche Android Auto", (d, w) -> openAppInfo())
-                .show();
+    private void explain(String title, String message, String action, Runnable go) {
+        new AlertDialog.Builder(this).setTitle(title).setMessage(message)
+                .setNegativeButton("Fermer", null)
+                .setPositiveButton(action, (d, w) -> go.run()).show();
+    }
+
+    private void enableAutoStart() {
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("Démarrage automatique")
+                .setMessage("Touchez « Ouvrir », puis « Android Auto VE », et activez le service. "
+                        + "L'app touchera alors le menu d'Android Auto à votre place.\n\n"
+                        + "Si l'activation est grisée ou refusée : « Fiche de l'app » → ⋮ → "
+                        + "« Autoriser les paramètres restreints », puis recommencez.\n\n"
+                        + "Sur Xiaomi, autorisez aussi « Ouvrir de nouvelles fenêtres en arrière-plan » dans la fiche de l'app.")
+                .setNegativeButton("Fermer", null)
+                .setNeutralButton("Fiche de l'app", (d, w) -> openAppInfo(getPackageName()))
+                .setPositiveButton("Ouvrir", (d, w) ->
+                        startActivity(new Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+        b.show();
+    }
+
+    private void developerMode() {
+        explain("Mode développeur", "Dans Android Auto, descendez tout en bas, touchez 10 fois « Version », puis acceptez.",
+                "Ouvrir Android Auto", () -> {
+                    if (!AutoStart.openAndroidAuto(this)) toast("Android Auto introuvable sur ce téléphone");
+                });
+    }
+
+    private void freeUsb() {
+        explain("Prise USB", "Dans la fiche d'Android Auto : « Ouvrir par défaut » → effacez les préférences "
+                        + "(et de même pour Gearslip).\n\nAu premier branchement de la voiture, choisissez "
+                        + "« Android Auto VE » → « Toujours ». Ensuite, il s'ouvrira directement, avant Android Auto.",
+                "Fiche d'Android Auto", () -> openAppInfo(AutoStart.AA));
     }
 
     @SuppressLint("MissingPermission")
@@ -161,7 +191,12 @@ public final class MainActivity extends Activity {
         } else {
             Journal.log("Test du dongle OBD…");
             new ObdReader(this, settings.obdAddress(), true,
-                    soc -> Journal.log(String.format(Locale.FRANCE, "OBD : batterie à %.1f %% ✔", soc))).start();
+                    (soc, health, temp) -> {
+                        Journal.log(String.format(Locale.FRANCE, "OBD : batterie à %.1f %% ✔, SoH %s, %s", soc,
+                                health > 0 ? String.format(Locale.FRANCE, "%.1f %%", health) : "non lu",
+                                Float.isNaN(temp) ? "température non lue" : Math.round(temp) + " °C"));
+                        runOnUiThread(this::refresh);
+                    }).start();
         }
     }
 
