@@ -123,24 +123,26 @@ final class Tls {
     }
 
     static SSLContext context(byte[] certPem, byte[] keyPem) throws Exception {
-        X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509")
-                .generateCertificate(new ByteArrayInputStream(certPem));
+        java.util.Collection<? extends java.security.cert.Certificate> certs =
+                CertificateFactory.getInstance("X.509").generateCertificates(new ByteArrayInputStream(certPem));
+        X509Certificate[] chain = certs.toArray(new X509Certificate[0]);
+        if (chain.length == 0) throw new IllegalArgumentException("certificat PEM absent");
         String b64 = new String(keyPem, StandardCharsets.US_ASCII)
                 .replaceAll("-----[^-]+-----", "").replaceAll("\\s", "");
         PrivateKey key = KeyFactory.getInstance("RSA")
                 .generatePrivate(new PKCS8EncodedKeySpec(Base64.getDecoder().decode(b64)));
         SSLContext ctx = SSLContext.getInstance("TLS");
-        ctx.init(new KeyManager[] {new FixedKey(cert, key)}, new TrustManager[] {new AcceptPeer()}, null);
+        ctx.init(new KeyManager[] {new FixedKey(chain, key)}, new TrustManager[] {new AcceptPeer()}, null);
         return ctx;
     }
 
     /** Présente toujours le même certificat, sans filtrage par émetteur. */
     private static final class FixedKey extends X509ExtendedKeyManager {
-        private final X509Certificate cert;
+        private final X509Certificate[] chain;
         private final PrivateKey key;
 
-        FixedKey(X509Certificate cert, PrivateKey key) {
-            this.cert = cert;
+        FixedKey(X509Certificate[] chain, PrivateKey key) {
+            this.chain = chain;
             this.key = key;
         }
 
@@ -154,7 +156,7 @@ final class Tls {
         @Override public String chooseServerAlias(String t, Principal[] i, Socket s) { return pick(t); }
         @Override public String chooseEngineClientAlias(String[] t, Principal[] i, SSLEngine e) { return pick(t); }
         @Override public String chooseEngineServerAlias(String t, Principal[] i, SSLEngine e) { return pick(t); }
-        @Override public X509Certificate[] getCertificateChain(String a) { return new X509Certificate[] {cert}; }
+        @Override public X509Certificate[] getCertificateChain(String a) { return chain; }
         @Override public PrivateKey getPrivateKey(String a) { return key; }
     }
 

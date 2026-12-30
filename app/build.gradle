@@ -1,6 +1,19 @@
-plugins { id "com.android.application" }
+plugins {
+    id "com.android.application"
+    id "org.jetbrains.kotlin.android"
+}
 
 def certDir = rootProject.file("certs")
+def ksPropsFile = rootProject.file("keystore.properties")
+def ksProps = new Properties()
+if (ksPropsFile.exists()) {
+    ksPropsFile.withInputStream { ksProps.load(it) }
+}
+def releaseStorePath = System.getenv("KEYSTORE_PATH") ?: ksProps.getProperty("storeFile")
+def releaseStorePass = System.getenv("STORE_PASSWORD") ?: ksProps.getProperty("storePassword")
+def releaseKeyAlias = System.getenv("KEY_ALIAS") ?: ksProps.getProperty("keyAlias")
+def releaseKeyPass = System.getenv("KEY_PASSWORD") ?: ksProps.getProperty("keyPassword")
+def hasReleaseSigning = releaseStorePath && releaseStorePass && releaseKeyAlias && releaseKeyPass
 
 android {
     namespace "com.aaproxy.ev"
@@ -13,9 +26,34 @@ android {
         versionCode 2
         versionName "1.1"
     }
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile rootProject.file(releaseStorePath)
+                storePassword releaseStorePass
+                keyAlias releaseKeyAlias
+                keyPassword releaseKeyPass
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+    buildTypes {
+        release {
+            debuggable false
+            minifyEnabled false
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = "17"
     }
     sourceSets.main.assets.srcDir(certDir)
 }

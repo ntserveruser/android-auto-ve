@@ -8,13 +8,13 @@ import java.util.Date;
 import java.util.Locale;
 
 /** Journal en mémoire, affiché dans l'app. */
-final class Journal {
+public final class Journal {
     private static final ArrayDeque<String> LINES = new ArrayDeque<>();
     private static Runnable listener;
 
     private Journal() {}
 
-    static synchronized void log(String m) {
+    public static synchronized void log(String m) {
         Log.i("AaEv", m);
         LINES.add(new SimpleDateFormat("HH:mm:ss", Locale.FRANCE).format(new Date()) + "  " + m);
         if (LINES.size() > 200) LINES.remove();

@@ -23,6 +23,8 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.aaproxy.ev.core.AaMenu;
+import com.aaproxy.ev.protocol.AaCertStatus;
+import com.aaproxy.ev.protocol.CertBridge;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -32,8 +34,8 @@ import java.util.function.IntConsumer;
 public final class MainActivity extends Activity {
     private Settings settings;
     private LinearLayout root;
-    private TextView server, log;
-    private Button auto, obd, manual, capacity, soh, consumption, weight;
+    private TextView server, cert, log;
+    private Button auto, obd, reextract, manual, capacity, soh, consumption, weight;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -63,6 +65,10 @@ public final class MainActivity extends Activity {
         });
         server = text("", 14);
 
+        text("Certificat côté voiture", 18);
+        cert = text("", 14);
+        reextract = button("Réextraire le certificat d'Android Auto", this::reextractCert);
+
         text("Batterie", 18);
         button("Tester le dongle OBD", this::testObd);
         manual = button("", () -> askNumber("Niveau actuel en % (vide = effacer)", 1, 100, v -> settings.setManualPercent(v)));
@@ -90,6 +96,13 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT >= 33) perms.add(Manifest.permission.POST_NOTIFICATIONS);
         perms.removeIf(p -> checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED);
         if (!perms.isEmpty()) requestPermissions(perms.toArray(new String[0]), 1);
+
+        new Thread(() -> {
+            if (!CertBridge.hasValidExtractedMd(this)) {
+                CertBridge.extract(this, false);
+                runOnUiThread(this::refreshCert);
+            }
+        }, "cert-init").start();
     }
 
     @Override protected void onResume() {
@@ -110,6 +123,7 @@ public final class MainActivity extends Activity {
                     : AutoStart.enabled() ? "Serveur Android Auto : arrêté, il démarrera tout seul"
                     : "Serveur Android Auto : arrêté, faites l'étape 1 ou démarrez-le à la main (Android Auto → ⋮)"));
         }).start();
+        refreshCert();
         auto.setText("1. Démarrage automatique : " + (AutoStart.enabled() ? "activé ✔" : "à activer"));
         obd.setText("3. Dongle OBD : " + (settings.obdAddress().isEmpty() ? "aucun (facultatif)" : settings.obdName() + " ✔"));
         int m = settings.manualPercent();
@@ -120,6 +134,31 @@ public final class MainActivity extends Activity {
         consumption.setText("Consommation à 110 km/h : " + settings.whPerKm() + " Wh/km");
         weight.setText("Masse : " + settings.weightKg() + " kg");
         log.setText(Journal.text());
+    }
+
+    private void refreshCert() {
+        new Thread(() -> {
+            boolean valid = CertBridge.hasValidExtractedMd(this);
+            AaCertStatus st = CertBridge.status(this);
+            runOnUiThread(() -> cert.setText(valid
+                    ? "Certificat : CarService extrait"
+                            + (st.getMdSubject().isEmpty() ? "" : " (" + st.getMdSubject() + ")") + " ✔"
+                    : "Certificat : public (repli — Android Auto non extrait)"));
+        }, "cert-status").start();
+    }
+
+    private void reextractCert() {
+        reextract.setEnabled(false);
+        reextract.setText("Extraction du certificat…");
+        new Thread(() -> {
+            CertBridge.ExtractOutcome out = CertBridge.extract(this, true);
+            runOnUiThread(() -> {
+                reextract.setEnabled(true);
+                reextract.setText("Réextraire le certificat d'Android Auto");
+                toast(out.message);
+                refresh();
+            });
+        }, "cert-extract").start();
     }
 
     private void openAppInfo(String pkg) {

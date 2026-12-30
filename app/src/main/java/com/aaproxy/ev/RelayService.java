@@ -204,8 +204,26 @@ public final class RelayService extends Service {
     }
 
     static Relay.Keys keys(Context c) throws Exception {
-        return new Relay.Keys(asset(c, "md_cert.pem"), asset(c, "md_key.pem"),
-                asset(c, "hu_cert.pem"), asset(c, "hu_key.pem"));
+        byte[] huCert = asset(c, "hu_cert.pem");
+        byte[] huKey = asset(c, "hu_key.pem");
+        com.aaproxy.ev.protocol.CertBridge.MdPem extracted = null;
+        try {
+            extracted = com.aaproxy.ev.protocol.CertBridge.loadExtractedMdPem(c);
+        } catch (Exception e) {
+            Journal.log("Extraction du certificat CarService impossible, repli sur le certificat public : " + e.getMessage());
+        }
+        if (extracted != null) {
+            try {
+                Relay.Keys k = new Relay.Keys(extracted.certPem, extracted.keyPem, huCert, huKey);
+                Journal.log("Certificat côté voiture : CarService extrait"
+                        + (extracted.subject.isEmpty() ? "" : " (" + extracted.subject + ")"));
+                return k;
+            } catch (Exception e) {
+                Journal.log("Certificat CarService extrait invalide, repli sur le certificat public : " + e.getMessage());
+            }
+        }
+        Journal.log("Certificat côté voiture : public (repli)");
+        return new Relay.Keys(asset(c, "md_cert.pem"), asset(c, "md_key.pem"), huCert, huKey);
     }
 
     static byte[] asset(Context c, String name) throws IOException {

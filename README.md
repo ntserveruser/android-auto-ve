@@ -62,8 +62,8 @@ Si rien n'est connu, rien n'est envoyé.
 - Câble USB uniquement, pas d'Android Auto sans fil.
 - Les courbes de puissance et de charge viennent d'un modèle générique (Ford, tiré d'aa-proxy-rs). Tout
   le reste est celui de votre voiture (voir « Calcul de l'autonomie »).
-- Certaines voitures d'après 2020 refusent le certificat public utilisé ici. La session s'arrête alors
-  pendant le TLS côté voiture : remplacer `certs/md_cert.pem` et `certs/md_key.pem`, puis recompiler.
+- Côté voiture, l'app extrait automatiquement le certificat CarService d'Android Auto installé sur le
+  téléphone (sans root) ; si l'extraction échoue, elle se replie sur le certificat public embarqué.
 - En cas de problème : **Copier le journal** dans l'app.
 
 ## Compiler
